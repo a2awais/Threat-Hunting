@@ -21,6 +21,6 @@ Most queries include:
 ## License
 Free to use/modify/share (attribution appreciated).
 
-Made with ❤️ by [Awais Munir](https://www.linkedin.com/in/iawais/)  
+Made with ❤️ by [Awais Munir](https://www.linkedin.com/in/a2awais/)  
 
 Questions? Open an issue or reach out on LinkedIn.
