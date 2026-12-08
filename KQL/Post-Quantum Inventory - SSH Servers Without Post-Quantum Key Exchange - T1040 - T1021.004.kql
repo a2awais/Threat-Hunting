@@ -1,0 +1,41 @@
+// Title:           Post-Quantum Inventory: SSH Servers Without Post-Quantum Key Exchange
+// Rationale:       Reads SSH version banners seen on the wire to find OpenSSH servers whose version can't offer post-quantum key exchange by default.
+//                  It covers your own servers and the ones your endpoints connect to, including appliances outside MDVM's software inventory.
+//                  Below OpenSSH 9.0 there is none; 9.0–9.8 default to sntrup761; ML-KEM is the default from 10.0.
+//                  What to do with the results: upgrade or replace servers below 9.0 first (they are often end-of-life OSes), confirm with ssh -Q kex, and ask vendors about non-OpenSSH SSH.
+// MITRE ATT&CK:    T1040 — Network Sniffing (harvest-now-decrypt-later)
+//                  T1021.004 — Remote Services: SSH (the traffic being protected)
+//                  Mitigations: M1041 — Encrypt Sensitive Information · M1051 — Update Software
+// tags:            SSH, OpenSSH, KeyExchange, mlkem768x25519, sntrup761, LegacySystems
+// Ref:             https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/
+//                  https://docs.zeek.org/en/master/reference/logs/ssh.html
+// ----------------------------------------------------------------------------
+DeviceNetworkEvents
+| where Timestamp > ago(14d)
+| where ActionType == "SshConnectionInspected"
+| extend AF = parse_json(AdditionalFields)
+| extend ServerBanner = tostring(AF.server), ClientBanner = tostring(AF.client), Direction = tostring(AF.direction)
+| where isnotempty(ServerBanner)
+| extend OpenSSHVersion = extract(@"OpenSSH(?:_for_Windows)?_(\d+\.\d+)", 1, ServerBanner)
+| extend PQKexCapability = case(
+    isempty(OpenSSHVersion),                                      "Non-OpenSSH server - verify with vendor",
+    parse_version(OpenSSHVersion) >= parse_version("10.0"),       "ML-KEM hybrid by default",
+    parse_version(OpenSSHVersion) >= parse_version("9.9"),        "ML-KEM available; sntrup761 hybrid default",
+    parse_version(OpenSSHVersion) >= parse_version("9.0"),        "sntrup761 hybrid by default (not NIST-standard)",
+                                                                  "No post-quantum key exchange")
+| where PQKexCapability != "ML-KEM hybrid by default"
+| extend Priority = case(PQKexCapability startswith "No post-quantum", 1, PQKexCapability startswith "Non-OpenSSH", 2,
+                         PQKexCapability startswith "sntrup761", 3, 4)
+| extend ServerHost = iff(Direction == "In", DeviceName, RemoteIP),
+         ServerPort = iff(Direction == "In", LocalPort, RemotePort),
+         Client     = iff(Direction == "In", RemoteIP, DeviceName)
+| summarize Sessions = count(),
+            DistinctClients = dcount(Client),
+            SampleClients = make_set(Client, 10),
+            ClientSoftware = make_set(ClientBanner, 5),
+            FirstSeen = min(Timestamp), LastSeen = max(Timestamp)
+    by Priority, PQKexCapability, Direction, ServerHost, ServerPort, ServerBanner
+| extend SampleClients = strcat_array(SampleClients, ", "), ClientSoftware = strcat_array(ClientSoftware, " | ")
+| sort by Priority asc, DistinctClients desc
+| project PQKexCapability, Direction, ServerHost, ServerPort, ServerBanner, DistinctClients, Sessions,
+          SampleClients, ClientSoftware, FirstSeen, LastSeen
