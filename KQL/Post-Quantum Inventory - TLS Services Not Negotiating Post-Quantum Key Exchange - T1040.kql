@@ -1,0 +1,61 @@
+// Title:           Post-Quantum Inventory: TLS Services Not Negotiating Post-Quantum Key Exchange
+// Rationale:       Lists TLS services on your endpoints (host, port, owning process) whose observed handshakes don't use hybrid ML-KEM key exchange.
+//                  Each row is traffic exposed to harvest-now-decrypt-later. The Finding column separates services that never negotiated PQC from services that can, but where some clients stay classical.
+//                  What to do with the results: enable TLS 1.3 plus the hybrid ML-KEM groups on the service, starting with the services that have the most clients.
+//                  Windows Schannel ships those groups disabled; OpenSSL 3.5+ offers them by default. Treat RSA key transport rows as urgent, because they have no forward secrecy at all.
+// MITRE ATT&CK:    T1040 — Network Sniffing (the harvest-now-decrypt-later collection step)
+//                  Mitigations: M1041 — Encrypt Sensitive Information · M1047 — Audit
+// tags:            TLS, TLS13, KeyExchang,e X25519MLKEM768, Schannel, OpenSSL, ServerHardening
+// Ref:             https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/
+//                  https://techcommunity.microsoft.com/blog/microsoftthreatprotectionblog/enrich-your-advanced-hunting-experience-using-network-layer-signals-from-zeek/3794693
+//                  https://techcommunity.microsoft.com/blog/post-quantum-crypto-tech-blog/windows-tls-1-3-and-post-quantum-crypto-faq/4556389
+//                  https://openssl-library.org/post/2025-04-08-openssl-35-final-release/index.html
+// ----------------------------------------------------------------------------
+let Lookback = 7d;
+let InboundTls = materialize(
+    DeviceNetworkEvents
+    | where Timestamp > ago(Lookback)
+    | where ActionType == "SslConnectionInspected"
+    | extend AF = parse_json(AdditionalFields)
+    | where tostring(AF.direction) == "In" and tostring(AF.established) == "true" and tostring(AF.resumed) != "true"
+    | extend TlsVersion  = tostring(AF.version),
+             Cipher      = tostring(AF.cipher),
+             Curve       = tolower(tostring(AF.curve)),
+             CertSubject = tostring(AF.subject),
+             CertIssuer  = tostring(AF.issuer)
+    | extend KeyExchange = case(
+        Curve matches regex @"mlkem|kyber|\b(4587|4588|4589|25497)\b", "PQC hybrid",
+        Cipher startswith "TLS_RSA_WITH",                               "RSA key transport (no forward secrecy)",
+        Cipher contains "_DHE_" or Curve startswith "ffdhe",             "Finite-field DHE",
+        isnotempty(Curve),                                              "Classical ECDHE",
+                                                                        "Not reported")
+    | summarize Sessions        = count(),
+                HybridSessions  = countif(KeyExchange == "PQC hybrid"),
+                DistinctClients = dcount(RemoteIP),
+                KeyExchanges    = make_set(KeyExchange),
+                TlsVersions     = make_set(TlsVersion),
+                Curves          = make_set(Curve, 10),
+                Ciphers         = make_set(Cipher, 10),
+                SampleClients   = make_set(RemoteIP, 5),
+                CertSubject     = take_anyif(CertSubject, isnotempty(CertSubject)),
+                CertIssuer      = take_anyif(CertIssuer, isnotempty(CertIssuer)),
+                FirstSeen = min(Timestamp), LastSeen = max(Timestamp)
+        by DeviceId, DeviceName, LocalIP, LocalPort
+    | where HybridSessions < Sessions);
+let InboundDevices = InboundTls | distinct DeviceId;
+// Inspection events carry no process context; resolve the owning process from connection events on the same host:port
+let ServiceProcesses = DeviceNetworkEvents
+    | where Timestamp > ago(Lookback)
+    | where ActionType in ("InboundConnectionAccepted", "ListeningConnectionCreated")
+    | where DeviceId in (InboundDevices)
+    | summarize ServiceProcess = make_set(InitiatingProcessFileName, 3) by DeviceId, LocalPort;
+InboundTls
+| lookup kind=leftouter ServiceProcesses on DeviceId, LocalPort
+| extend Finding = iff(HybridSessions == 0, "Service never negotiated PQC", "PQC-capable; some clients classical"),
+         TLS13Observed = iff(set_has_element(TlsVersions, "TLSv13"), "Yes", "No")
+| extend ServiceProcess = strcat_array(ServiceProcess, ", "), KeyExchanges = strcat_array(KeyExchanges, ", "),
+         TlsVersions = strcat_array(TlsVersions, ", "), Curves = strcat_array(Curves, ", "),
+         Ciphers = strcat_array(Ciphers, ", "), SampleClients = strcat_array(SampleClients, ", ")
+| project Finding, DeviceName, LocalIP, LocalPort, ServiceProcess, TLS13Observed, TlsVersions, KeyExchanges, Curves, Ciphers,
+          Sessions, HybridSessions, DistinctClients, SampleClients, CertSubject, CertIssuer, FirstSeen, LastSeen
+| sort by Finding desc, DistinctClients desc          // "Service never negotiated PQC" first
