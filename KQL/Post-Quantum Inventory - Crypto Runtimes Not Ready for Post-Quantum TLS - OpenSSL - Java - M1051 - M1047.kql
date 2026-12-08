@@ -1,0 +1,30 @@
+// Title:           Post-Quantum Inventory: Crypto Runtimes Not Ready for Post-Quantum TLS (OpenSSL / Java)
+// Rationale:       Lists installed OpenSSL and Java runtimes below the first versions that negotiate hybrid ML-KEM TLS: OpenSSL 3.5, and Java 27 (JEP 527).
+//                  Results are grouped by version, with the affected devices and end-of-support status.
+//                  What to do with the results: build the upgrade backlog, put end-of-life and internet-facing hosts first, and cross-check with query 03 to find which installs actually make TLS connections.
+//                  Note that hybrid TLS lands in a non-LTS Java release.
+// MITRE ATT&CK:    Mitigations: M1051 — Update Software · M1047 — Audit
+// tags:            OpenSSL, Java, JDK, SoftwareInventory, PatchManagement, EndOfSupport
+// Ref:             https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/
+//                  https://openssl-library.org/post/2025-04-08-openssl-35-final-release/index.html
+//                  https://openjdk.org/jeps/527
+// ----------------------------------------------------------------------------
+DeviceTvmSoftwareInventory
+| extend Name = tolower(SoftwareName)
+| extend Runtime = case(
+    Name contains "openssl", "OpenSSL",
+    Name matches regex @"(^|[_\s-])(jdk|jre|openjdk)([_\s-]|$)" or Name contains "java_se" or Name contains "java_runtime", "Java (SunJSSE)",
+    "")
+| where isnotempty(Runtime)
+| extend PQCMinVersion = iff(Runtime == "OpenSSL", "3.5.0", "27.0")
+| extend BaseVersion = extract(@"^(\d+(?:\.\d+){0,3})", 1, SoftwareVersion)
+| extend Finding = case(
+    isempty(BaseVersion),                                         "Version not parsed - verify manually",
+    parse_version(BaseVersion) >= parse_version(PQCMinVersion),   "PQC-capable",
+                                                                  "Below PQC-capable version")
+| where Finding != "PQC-capable"
+| summarize Devices = dcount(DeviceId), DeviceNames = make_set(DeviceName, 50)
+    by Finding, Runtime, SoftwareVendor, SoftwareName, SoftwareVersion, PQCMinVersion, EndOfSupportStatus
+| extend DeviceNames = strcat_array(DeviceNames, ", ")
+| project Finding, Runtime, SoftwareVendor, SoftwareName, SoftwareVersion, PQCMinVersion, EndOfSupportStatus, Devices, DeviceNames
+| sort by Runtime asc, Devices desc
