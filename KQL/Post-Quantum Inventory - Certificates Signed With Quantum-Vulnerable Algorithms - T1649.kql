@@ -1,0 +1,60 @@
+// Title:           Post-Quantum Inventory: Certificates Signed With Quantum-Vulnerable Algorithms
+// Rationale:       Inventories every unexpired RSA/ECDSA certificate across your MDVM-onboarded endpoints.
+//                  Each certificate is ranked by risk tier (MD5/SHA-1, RSA below 2048, P-256-class ECDSA, RSA-2048) and shows its role, store and the devices that hold it.
+//                  CA certificates with 256-bit keys that are still valid on 15 Mar 2027 are flagged, because that is when Chrome stops trusting P-256 CA keys in publicly trusted chains.
+//                  What to do with the results: re-issue end-entity certificates in tiers 1–4, plan the migration of your enterprise CA hierarchy, check whether flagged CAs chain to a public root,
+//                  and investigate unfamiliar trust anchors that appear on only a few devices.
+// MITRE ATT&CK:    T1649 — Steal or Forge Authentication Certificates
+//                  T1553.004 — Subvert Trust Controls: Install Root Certificate
+//                  Mitigation: M1047 — Audit
+// tags:            Certificates, PKI, X509, RSA, ECDSA, P256, ChromeDistrust, TrustStore
+// Ref:             https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/
+//                  https://blog.google/security/keeping-https-connections-safe-in-chrome/
+// ----------------------------------------------------------------------------
+let ChromeP256Cutoff = datetime(2027-03-15);
+// Optional: Windows-shipped legacy "Root Agency" test cert (md5RSA-512, LocalMachine\CA). Verify the thumbprint in your data before relying on it.
+let ExcludeThumbprints = dynamic(["FEE449EE0E3965A5246F000E87FDE2A065FD89D4"]);
+let DeviceNames = DeviceTvmSoftwareInventory
+    | summarize DeviceName = take_any(DeviceName) by DeviceId;
+DeviceTvmCertificateInfo
+| where not(toupper(Thumbprint) in (ExcludeThumbprints))
+| extend Sig       = tolower(SignatureAlgorithm),
+         Expires   = todatetime(ExpirationDate),
+         SubjectCN = tostring(parse_json(tostring(IssuedTo))["CommonName"]),
+         IssuerCN  = tostring(parse_json(tostring(IssuedBy))["CommonName"]),
+         Store     = extract(@"::(.+)\\[^\\]+$", 1, Path),                 // e.g. LocalMachine\CA
+         KeyUsageText = strcat_array(todynamic(KeyUsage), ", "),
+         EkuText   = strcat_array(todynamic(ExtendedKeyUsage), ", ")
+| where isnull(Expires) or Expires > now()
+| extend SigFamily = case(
+    Sig contains "ecdsa" or Sig startswith "1.2.840.10045.4.", "ECDSA",
+    Sig contains "rsa"   or Sig startswith "1.2.840.113549.1.1.", "RSA",
+    "Other")
+| where SigFamily in ("ECDSA", "RSA")
+// KeySize is reported for RSA; if MDVM leaves it empty for ECDSA, infer from the signature hash (convention, flagged as inferred)
+| extend KeyBits = coalesce(toint(KeySize), case(Sig contains "sha256ecdsa", 256, Sig contains "sha384ecdsa", 384,
+                                                  Sig contains "sha512ecdsa", 521, int(null)))
+| extend KeyBitsSource = case(isnotnull(toint(KeySize)), "Reported", isnotnull(KeyBits), "Inferred from signature hash", "Unknown")
+| extend IsCA = SubjectType contains_cs "CA" or SubjectType contains "authority",
+         IsSelfSigned = tostring(IssuedTo) == tostring(IssuedBy)
+| extend CertRole = case(IsCA and IsSelfSigned, "Root CA", IsCA, "Intermediate CA",
+                         IsSelfSigned, "Self-signed (non-CA)", "End entity")
+| extend RiskTier = case(
+    Sig startswith "md5" or Sig startswith "sha1"
+      or Sig in ("1.2.840.113549.1.1.4", "1.2.840.113549.1.1.5", "1.2.840.10045.4.1"), "1 - Broken hash (MD5/SHA-1)",
+    isnull(KeyBits),                                "5 - Key size unknown",
+    SigFamily == "RSA"   and KeyBits < 2048,        "2 - RSA below 2048",
+    SigFamily == "ECDSA" and KeyBits <= 256,        "3 - ECDSA 256-bit class",
+    SigFamily == "RSA"   and KeyBits < 3072,        "4 - RSA 2048-class",
+                                                    "6 - Classical, CNSA 1.0 size")
+// Chrome flag only where the key size describes the CA's own key (reported, or self-signed)
+| extend P256CAKeyPastChromeCutoff = iff(IsCA and KeyBits == 256 and (KeyBitsSource == "Reported" or IsSelfSigned)
+                                         and (isnull(Expires) or Expires > ChromeP256Cutoff), "Yes", "No")
+| lookup kind=leftouter DeviceNames on DeviceId
+| summarize Devices = dcount(DeviceId), DeviceNames = make_set(DeviceName, 50), Stores = make_set(Store, 5)
+    by RiskTier, CertRole, P256CAKeyPastChromeCutoff, SubjectCN, IssuerCN, SignatureAlgorithm, KeyBits, KeyBitsSource,
+       Expires, KeyUsageText, EkuText, Thumbprint
+| extend DeviceNames = strcat_array(DeviceNames, ", "), Stores = strcat_array(Stores, ", ")
+| project RiskTier, CertRole, P256CAKeyPastChromeCutoff, SubjectCN, IssuerCN, SignatureAlgorithm, KeyBits, KeyBitsSource,
+          Expires, Stores, Devices, DeviceNames, KeyUsage = KeyUsageText, ExtendedKeyUsage = EkuText, Thumbprint
+| sort by P256CAKeyPastChromeCutoff desc, RiskTier asc, Devices desc
