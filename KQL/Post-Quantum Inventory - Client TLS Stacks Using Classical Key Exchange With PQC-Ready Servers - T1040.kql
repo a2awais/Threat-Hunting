@@ -1,0 +1,58 @@
+// Title:           Post-Quantum Inventory: Client TLS Stacks Using Classical Key Exchange With PQC-Ready Servers
+// Rationale:       Uses JA4 fingerprints to find client TLS stacks that negotiate classical key exchange with servers that other clients in your estate already reach with hybrid ML-KEM,
+//                  which proves those servers support it. StackStatus separates stacks that never negotiated PQC (a real client gap) from stacks that do support it
+//                  but went classical with some destinations (usually load-balancer variance). Each row is one TLS stack, with its highest TLS version, the devices running it and sample destinations.
+//                  What to do with the results: start with "Never negotiated PQC" and follow NextStep. Stacks capped at TLS 1.2 need upgrading. TLS 1.3 stacks need hybrid groups enabled,
+//                  or a version that has them: Windows Schannel (off by default), Java 27+ (JEP 527), OpenSSL 3.5+.
+//                  To find the owning app, take a DeviceName and LastSeen and pivot to ConnectionSuccess events.
+// MITRE ATT&CK:    T1040 — Network Sniffing (harvest-now-decrypt-later)
+//                  Mitigations: M1041 — Encrypt Sensitive Information · M1047 — Audit
+// tags:            TLS, JA4, ClientFingerprint, KeyExchange, X25519MLKEM768, Java, Schannel
+// Ref:             https://www.nsa.gov/Press-Room/Press-Releases-Statements/Press-Release-View/Article/4662430/nsa-advises-immediate-transition-to-post-quantum-cryptography-to-protect-nation/
+//                  https://techcommunity.microsoft.com/blog/microsoftthreatprotectionblog/enrich-your-advanced-hunting-experience-using-network-layer-signals-from-zeek/3794693
+//                  https://techcommunity.microsoft.com/blog/post-quantum-crypto-tech-blog/windows-tls-1-3-and-post-quantum-crypto-faq/4556389
+//                  https://github.com/FoxIO-LLC/ja4
+//                  https://openjdk.org/jeps/527
+// ----------------------------------------------------------------------------
+let Lookback = 7d;
+let OutboundTls = materialize(
+    DeviceNetworkEvents
+    | where Timestamp > ago(Lookback)
+    | where ActionType == "SslConnectionInspected"
+    | extend AF = parse_json(AdditionalFields)
+    | where tostring(AF.direction) == "Out" and tostring(AF.established) == "true" and tostring(AF.resumed) != "true"
+    | extend SNI = tolower(tostring(AF.server_name)), Curve = tolower(tostring(AF.curve)),
+             TlsVersion = tostring(AF.version), JA4 = tostring(AF.ja4)
+    | where isnotempty(SNI) and isnotempty(JA4)
+    | extend IsHybrid = Curve matches regex @"mlkem|kyber|\b(4587|4588|4589|25497)\b"
+    | project Timestamp, DeviceId, DeviceName, SNI, Curve, TlsVersion, JA4, IsHybrid);
+// Destinations proven PQC-capable: at least one client in the estate negotiated hybrid ML-KEM with them
+let PqcProvenDestinations = OutboundTls | where IsHybrid | distinct SNI;
+OutboundTls
+| where SNI in (PqcProvenDestinations)
+// Per stack: did it EVER negotiate hybrid? Separates real client gaps from destination/load-balancer variance
+| summarize HybridSessions     = countif(IsHybrid),
+            ClassicalSessions  = countif(not(IsHybrid)),
+            Devices            = dcountif(DeviceId, not(IsHybrid)),
+            DeviceNames        = make_set_if(DeviceName, not(IsHybrid), 25),
+            Destinations       = dcountif(SNI, not(IsHybrid)),
+            SampleDestinations = make_set_if(SNI, not(IsHybrid), 10),
+            NegotiatedTLS      = make_set_if(TlsVersion, not(IsHybrid)),
+            Curves             = make_set_if(Curve, not(IsHybrid), 5),
+            FirstSeen = minif(Timestamp, not(IsHybrid)), LastSeen = maxif(Timestamp, not(IsHybrid))
+    by JA4
+| where ClassicalSessions > 0
+| extend JA4Ver = substring(JA4, 1, 2)                                 // JA4 version field: 13, 12, 11, 10, s3...
+| extend ClientMaxTLS = case(JA4Ver == "13", "TLS 1.3", JA4Ver == "12", "TLS 1.2", JA4Ver == "11", "TLS 1.1",
+                             JA4Ver == "10", "TLS 1.0", strcat("Other (", JA4Ver, ")"))
+| extend StackStatus = iff(HybridSessions == 0, "Never negotiated PQC", "PQC-capable; classical with some destinations")
+| extend NextStep = case(
+    HybridSessions > 0,         "Low priority - stack supports PQC; check destination/load-balancer variance",
+    ClientMaxTLS == "TLS 1.3",  "Enable hybrid ML-KEM groups, or upgrade if this stack version lacks them",
+                                "Upgrade stack - no PQC below TLS 1.3")
+| extend Priority = iff(HybridSessions == 0, 1, 2)
+| extend DeviceNames = strcat_array(DeviceNames, ", "), SampleDestinations = strcat_array(SampleDestinations, ", "),
+         NegotiatedTLS = strcat_array(NegotiatedTLS, ", "), Curves = strcat_array(Curves, ", ")
+| sort by Priority asc, Devices desc, ClassicalSessions desc
+| project JA4, StackStatus, ClientMaxTLS, NextStep, Devices, ClassicalSessions, HybridSessions, Destinations,
+          SampleDestinations, NegotiatedTLS, Curves, DeviceNames, FirstSeen, LastSeen
