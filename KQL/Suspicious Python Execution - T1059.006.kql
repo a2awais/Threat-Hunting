@@ -1,0 +1,89 @@
+// Title:          Threat Hunt: High-Fidelity Suspicious Python Execution
+// Rationale:      Hunts for suspicious Python interpreter activity and scores each result.
+//                  Signals include renamed interpreters, inline code that uses networking, process, or encoding functions, Python launched by Office apps, script hosts, or LOLBins, and interpreters
+//                  or scripts running from user-writable paths. It also checks whether Python launched shells or discovery tools, or connected to public destinations (package repositories are excluded).
+//                  Weak signals only show up when they occur together, which keeps noise low.
+//                  Results are ranked by severity and include the process chain, command lines, child processes, and remote destinations for quick triage.
+// MITRE ATT&CK:    T1059.006 – Command and Scripting Interpreter: Python
+// False positives: Developer tools, data-science workloads, installers, and IT automation. Review the parent-process exclusions for your environment.
+// ----------------------------------------------------------------------------
+let Lookback = 1d;
+let MinScore = 3;
+let PyRegex = @"(?i)^(pythonw?(3(\.\d+)?)?|pyw?)\.exe$";
+let PyOriginalNames = dynamic(["python.exe", "pythonw.exe", "py.exe", "pyw.exe"]);
+let ExcludedParents = dynamic(["code.exe", "cursor.exe", "pycharm64.exe", "idea64.exe",
+    "devenv.exe", "jupyter.exe", "jupyter-notebook.exe", "spyder.exe", "conda.exe"]);
+let SuspiciousParents = dynamic(["winword.exe", "excel.exe", "powerpnt.exe", "outlook.exe",
+    "mshta.exe", "wscript.exe", "cscript.exe", "wmiprvse.exe", "rundll32.exe", "regsvr32.exe"]);
+let SuspiciousChildren = dynamic(["cmd.exe", "powershell.exe", "pwsh.exe", "whoami.exe", "net.exe",
+    "net1.exe", "nltest.exe", "reg.exe", "schtasks.exe", "certutil.exe", "rundll32.exe", "wmic.exe"]);
+let BenignPyDomains = dynamic(["pypi.org", "files.pythonhosted.org", "pythonhosted.org", "python.org"]);
+// Python spawning shells / discovery / LOLBins
+let PyChildren = DeviceProcessEvents
+| where Timestamp >= ago(Lookback)
+| where InitiatingProcessFileName matches regex PyRegex
+    or InitiatingProcessVersionInfoOriginalFileName in~ (PyOriginalNames)
+| where FileName in~ (SuspiciousChildren)
+| summarize ChildSet = make_set(FileName, 10), ChildCmdSet = make_set(ProcessCommandLine, 3)
+    by DeviceId, PyPid = InitiatingProcessId, PyCreated = InitiatingProcessCreationTime;
+// Python connecting to public destinations (excluding package repositories)
+let PyNetwork = DeviceNetworkEvents
+| where Timestamp >= ago(Lookback)
+| where InitiatingProcessFileName matches regex PyRegex
+    or InitiatingProcessVersionInfoOriginalFileName in~ (PyOriginalNames)
+| where RemoteIPType == "Public"
+| where not(RemoteUrl has_any (BenignPyDomains))
+| summarize NetSet = make_set(strcat(iff(isempty(RemoteUrl), RemoteIP, RemoteUrl), ":", RemotePort), 10)
+    by DeviceId, PyPid = InitiatingProcessId, PyCreated = InitiatingProcessCreationTime;
+DeviceProcessEvents
+| where Timestamp >= ago(Lookback)
+| where FileName matches regex PyRegex or ProcessVersionInfoOriginalFileName in~ (PyOriginalNames)
+| where InitiatingProcessFileName !in~ (ExcludedParents)
+| extend
+    RenamedInterpreter    = not(FileName matches regex PyRegex),
+    InlineExecution       = ProcessCommandLine matches regex @"(^|\s)-c(\s|""|')",
+    InterpreterInUserPath = FolderPath matches regex @"(?i)\\(Temp|Downloads|Users\\Public|AppData\\Roaming)\\",
+    ScriptInUserPath      = ProcessCommandLine matches regex @"(?i)\\(Temp|Downloads|Users\\Public|AppData\\Roaming)\\[^""]*?\.py[cwz]?\b",
+    SuspiciousParent      = InitiatingProcessFileName in~ (SuspiciousParents)
+| extend InlineSuspiciousCode = InlineExecution
+    and ProcessCommandLine matches regex @"(?i)\b(socket|subprocess|base64|b64decode|ctypes|urllib|requests|exec|eval|__import__|marshal|zlib)\b"
+| join kind=leftouter PyChildren on DeviceId, $left.ProcessId == $right.PyPid, $left.ProcessCreationTime == $right.PyCreated
+| join kind=leftouter PyNetwork  on DeviceId, $left.ProcessId == $right.PyPid, $left.ProcessCreationTime == $right.PyCreated
+| extend
+    SpawnedSuspiciousChild = coalesce(array_length(ChildSet), 0) > 0,
+    PublicNetwork          = coalesce(array_length(NetSet), 0) > 0
+| extend Score =
+      3 * toint(RenamedInterpreter)
+    + 3 * toint(InlineSuspiciousCode)
+    + 3 * toint(SuspiciousParent)
+    + 2 * toint(InterpreterInUserPath)
+    + 2 * toint(SpawnedSuspiciousChild)
+    + 1 * toint(ScriptInUserPath)
+    + 1 * toint(PublicNetwork)
+| where Score >= MinScore
+// ---------- Analyst-friendly output (plain strings, no arrays) ----------
+| extend
+    Severity      = case(Score >= 6, "High", Score >= 4, "Medium", "Low"),
+    User          = iff(isempty(AccountDomain), AccountName, strcat(AccountDomain, @"\", AccountName)),
+    HuntReasons   = strcat_array(array_concat(
+        iff(RenamedInterpreter,     dynamic(["Renamed interpreter"]), dynamic([])),
+        iff(InlineSuspiciousCode,   dynamic(["Inline suspicious code"]), dynamic([])),
+        iff(SuspiciousParent,       dynamic(["Office/script host/LOLBin parent"]), dynamic([])),
+        iff(InterpreterInUserPath,  dynamic(["Interpreter in user-writable path"]), dynamic([])),
+        iff(SpawnedSuspiciousChild, dynamic(["Spawned shell/discovery tool"]), dynamic([])),
+        iff(ScriptInUserPath,       dynamic(["Script in user-writable path"]), dynamic([])),
+        iff(PublicNetwork,          dynamic(["Public network connection"]), dynamic([]))), " | "),
+    ProcessChain  = strcat(InitiatingProcessParentFileName, " > ", InitiatingProcessFileName, " > ", FileName),
+    ChildProcesses     = iff(isnull(ChildSet), "-", strcat_array(ChildSet, ", ")),
+    ChildCommandLines  = iff(isnull(ChildCmdSet), "-", strcat_array(ChildCmdSet, " || ")),
+    RemoteDestinations = iff(isnull(NetSet), "-", strcat_array(NetSet, ", "))
+| project
+    Timestamp, Severity, Score, DeviceName, User, HuntReasons,
+    ProcessChain,
+    PythonCommandLine = ProcessCommandLine,
+    ParentCommandLine = InitiatingProcessCommandLine,
+    ChildProcesses, ChildCommandLines, RemoteDestinations,
+    PythonPath = FolderPath,
+    OriginalFileName = ProcessVersionInfoOriginalFileName,
+    SHA256, DeviceId, ReportId
+| order by Score desc, Timestamp desc
