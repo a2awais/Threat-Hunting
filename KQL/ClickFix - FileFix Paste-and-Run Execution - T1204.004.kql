@@ -1,0 +1,148 @@
+// Title:           ClickFix / FileFix Paste-and-Run Execution
+// Rationale:       Hunts for malicious commands that users were socially engineered into pasting and running, either through the Windows Run dialog (ClickFix) or a File Explorer or browser file-upload address bar (FileFix).
+//                  Each result starts from the paste record (the RunMRU or TypedPaths registry entry).
+//                  A pasted command is only flagged when it names a Windows tool and also shows malicious intent: a download, in-memory or encoded execution,
+//                  a # comment or space-padding trick, a network-share/WebDAV path, or nslookup staging.
+//                  Caret obfuscation is removed before matching. If no paste record exists, the query falls back to the browser file-upload dialog launching a Windows tool with the same intent patterns.
+//                  Each result is matched to the process that ran within 15 seconds and to what that process did next (public network connections and child processes).
+//                  Rows are ranked Critical, High or Medium, and include the extracted URL/host IOCs and a recommended next step for quick triage.
+// MITRE ATT&CK:    T1204.004 – User Execution: Malicious Copy and Paste
+//                  T1059.001 – Command and Scripting Interpreter: PowerShell
+//                  T1059.003 – Command and Scripting Interpreter: Windows Command Shell
+//                  T1218.005 – System Binary Proxy Execution: Mshta
+//                  T1105 – Ingress Tool Transfer
+// False positives: Admins running scripts or download commands from Win+R, or internal tools launched from network shares. Review these and add verified internal hosts to an allowlist if needed.
+// tags:            ClickFix, FileFix, FakeCAPTCHA, Paste-and-Run, SocialEngineering, LOLBins, PowerShell, mshta, RunMRU, TypedPaths, KQL
+// Ref:             https://cloud.google.com/blog/topics/threat-intelligence/agentic-threat-activity-crosses-a-significant-threshold
+//                  https://www.microsoft.com/en-us/security/blog/2025/08/21/think-before-you-clickfix-analyzing-the-clickfix-social-engineering-technique/
+//                  https://www.elastic.co/guide/en/security/8.19/prebuilt-rule-8-19-34-potential-execution-via-filefix-phishing-attack.html
+//                  https://www.sangfor.com/farsight-labs-threat-intelligence/cybersecurity/midnight-neptune-claude-code-sombermeme-backdoor
+//                  https://detection.fyi/elastic/detection-rules/windows/execution_windows_filefix_typedpaths/
+//                  https://www.trackr.live/2026/07/22/filefix-browser-parent-process-detection/
+//                  https://mrd0x.com/filefix-clickfix-alternative/
+// ----------------------------------------------------------------------------
+let Lookback = 30d;
+let CorrSec = 15;
+let Lolbins = dynamic(["powershell.exe","pwsh.exe","cmd.exe","mshta.exe","msiexec.exe","rundll32.exe","regsvr32.exe",
+    "wscript.exe","cscript.exe","certutil.exe","certreq.exe","bitsadmin.exe","curl.exe","forfiles.exe","finger.exe","nslookup.exe","conhost.exe"]);
+let Browsers = dynamic(["chrome.exe","msedge.exe","brave.exe","opera.exe","vivaldi.exe","firefox.exe"]);
+let LolbinRx   = @"(?i)(^|[\s""'\\/%])(powershell|pwsh|cmd|comspec|mshta|msiexec|rundll32|regsvr32|wscript|cscript|certutil|certreq|bitsadmin|curl|wget|forfiles|finger|nslookup|conhost)(\.exe|%)?([\s""']|$)";
+let DownloadRx = @"(?i)\b(iwr|irm|invoke-webrequest|invoke-restmethod|downloadstring|downloadfile|downloaddata|net\.webclient|start-bitstransfer)\b|\b(curl|wget)(\.exe)?\s|urlcache|/transfer|https?://";
+let ExecRx     = @"(?i)\biex\b|invoke-expression|frombase64string|start-process|\s-e(c|nc|ncodedcommand)?\s+[a-z0-9+/=]{20,}|\|\s*(cmd|powershell|pwsh|iex)\b|mshta(\.exe)?\W+https?:|msiexec.*\s/i\s*https?:";
+let HiddenRx   = @"(?i)\s-w(in(dowstyle)?)?\s+(h(idden)?|1|min)\b|\s-noni|\s-nop\b";
+let LureRx     = @"\s#\s*\S|\s{15,}";
+let UncRx      = @"\\\\[a-zA-Z0-9][a-zA-Z0-9.\-]*(@(ssl|\d+))?\\";
+let DnsRx      = @"(?i)nslookup(\.exe)?\s+\S+\s+\d{1,3}(\.\d{1,3}){3}";
+let RawIpRx    = @"https?://\d{1,3}(\.\d{1,3}){3}";
+// 1) Paste artifacts: RunMRU (Win+R / ClickFix) and TypedPaths (address bar / FileFix)
+let Pastes = DeviceRegistryEvents
+| where Timestamp >= ago(Lookback)
+| where ActionType == "RegistryValueSet"
+| where RegistryKey has_any (@"\Explorer\RunMRU", @"\Explorer\TypedPaths")
+| where RegistryValueName != "MRUList"
+| extend PastedCommand = trim_end(@"\\1", RegistryValueData)
+| extend N = replace_string(PastedCommand, "^", "")          // defeat caret obfuscation
+| where N matches regex LolbinRx
+| extend Download = N matches regex DownloadRx, Execute = N matches regex ExecRx,
+    Hidden = N matches regex HiddenRx, Lure = N matches regex LureRx,
+    Unc = N matches regex UncRx, Dns = N matches regex DnsRx, RawIp = N matches regex RawIpRx
+| where Download or Execute or Lure or Unc or Dns
+| project DeviceId, DeviceName, ArtifactTime = Timestamp, ArtifactReportId = ReportId,
+    EntryPoint = iff(RegistryKey has "RunMRU", "Win+R Run dialog (ClickFix)", "Address bar / file dialog (FileFix)"),
+    User = strcat(InitiatingProcessAccountDomain, @"\", InitiatingProcessAccountName),
+    PastedCommand, Download, Execute, Hidden, Lure, Unc, Dns, RawIp;
+// 2) Process that actually executed (closest match in window)
+let Ctx = materialize(Pastes
+| project DeviceId, ArtifactReportId, ArtifactTime
+| join kind=inner (
+    DeviceProcessEvents
+    | where Timestamp >= ago(Lookback)
+    | where InitiatingProcessFileName =~ "explorer.exe" or InitiatingProcessFileName in~ (Browsers)
+    | where FileName in~ (Lolbins) or ProcessVersionInfoOriginalFileName in~ (Lolbins)
+    | project DeviceId, ProcTime = Timestamp, ProcId = ProcessId, ProcCreated = ProcessCreationTime,
+        FileName, ProcessCommandLine, SHA256, IntegrityLevel = ProcessIntegrityLevel,
+        ParentName = InitiatingProcessFileName, GrandParent = InitiatingProcessParentFileName, ProcReportId = ReportId
+  ) on DeviceId
+| extend Delta = abs(datetime_diff('second', ProcTime, ArtifactTime))
+| where Delta <= CorrSec
+| summarize arg_min(Delta, ProcTime, ProcId, ProcCreated, FileName, ProcessCommandLine, SHA256,
+    IntegrityLevel, ParentName, GrandParent, ProcReportId) by DeviceId, ArtifactReportId);
+let PasteHits = Pastes
+| join kind=leftouter Ctx on DeviceId, ArtifactReportId
+| project Timestamp = ArtifactTime, DeviceId, DeviceName, User, EntryPoint, PastedCommand,
+    SecondsToExec = datetime_diff('second', ProcTime, ArtifactTime),
+    ProcId, ProcCreated, FileName, ProcessCommandLine, SHA256, IntegrityLevel, ParentName, GrandParent, ProcReportId,
+    Download, Execute, Hidden, Lure, Unc, Dns, RawIp;
+// 3) FileFix fallback: browser file-upload dialog process spawning a LOLBin (no registry artifact)
+let PickerHits = DeviceProcessEvents
+| where Timestamp >= ago(Lookback)
+| where InitiatingProcessFileName in~ (Browsers)
+| where InitiatingProcessCommandLine has "--message-loop-type-ui" and InitiatingProcessCommandLine has "--service-sandbox-type=none"
+| where FileName in~ (Lolbins) or ProcessVersionInfoOriginalFileName in~ (Lolbins)
+| extend N = replace_string(ProcessCommandLine, "^", "")
+| extend Download = N matches regex DownloadRx, Execute = N matches regex ExecRx,
+    Hidden = N matches regex HiddenRx, Lure = N matches regex LureRx,
+    Unc = N matches regex UncRx, Dns = N matches regex DnsRx, RawIp = N matches regex RawIpRx
+| where Download or Execute or Lure or Unc or Dns or Hidden
+| join kind=leftanti (Ctx | project DeviceId, ReportId = ProcReportId) on DeviceId, ReportId
+| project Timestamp, DeviceId, DeviceName, User = strcat(AccountDomain, @"\", AccountName),
+    EntryPoint = "Browser file-upload dialog (FileFix, no registry artifact)", PastedCommand = "-",
+    SecondsToExec = tolong(0), ProcId = ProcessId, ProcCreated = ProcessCreationTime,
+    FileName, ProcessCommandLine, SHA256, IntegrityLevel = ProcessIntegrityLevel,
+    ParentName = InitiatingProcessFileName, GrandParent = InitiatingProcessParentFileName, ProcReportId = ReportId,
+    Download, Execute, Hidden, Lure, Unc, Dns, RawIp;
+let Hits = materialize(union PasteHits, PickerHits);
+let Devs = Hits | distinct DeviceId;
+// 4) Follow-on activity of the executed process: public connections + child processes
+let Net = DeviceNetworkEvents
+| where Timestamp >= ago(Lookback)
+| where DeviceId in (Devs)
+| where ActionType in ("ConnectionSuccess", "ConnectionAttempt", "ConnectionRequest")
+| where RemoteIPType == "Public"
+| summarize RemoteDestinations = strcat_array(make_set(strcat(iff(isempty(RemoteUrl), RemoteIP, RemoteUrl), ":", RemotePort), 10), ", ")
+    by DeviceId, ProcId = InitiatingProcessId, ProcCreated = InitiatingProcessCreationTime;
+let Kids = DeviceProcessEvents
+| where Timestamp >= ago(Lookback)
+| where DeviceId in (Devs)
+| where FileName !~ "conhost.exe"
+| summarize ChildProcesses = strcat_array(make_set(FileName, 10), ", "), ChildCommandSample = take_any(ProcessCommandLine)
+    by DeviceId, ProcId = InitiatingProcessId, ProcCreated = InitiatingProcessCreationTime;
+Hits
+| join kind=leftouter Net  on DeviceId, ProcId, ProcCreated
+| join kind=leftouter Kids on DeviceId, ProcId, ProcCreated
+| extend Src = strcat(PastedCommand, " ", ProcessCommandLine)
+| extend
+    Executed = iff(isnotempty(FileName), "Yes", "Not observed"),
+    FollowOn = isnotempty(RemoteDestinations) or isnotempty(ChildProcesses),
+    IOC_Url  = extract(@"(?i)(https?://[^\s'""|;)]+)", 1, Src),
+    IOC_Host = coalesce(extract(@"(?i)https?://([^/:\s'""]+)", 1, Src),
+                        extract(@"\\\\([a-zA-Z0-9][a-zA-Z0-9.\-]*)", 1, Src),
+                        extract(@"(?i)nslookup(?:\.exe)?\s+\S+\s+(\d{1,3}(?:\.\d{1,3}){3})", 1, Src))
+| extend Severity = case(
+    Executed == "Yes" and FollowOn, "Critical",
+    Execute or Lure or Dns or Unc, "High",
+    "Medium")
+| extend
+    SeverityRank = case(Severity == "Critical", 1, Severity == "High", 2, 3),
+    HuntReasons = strcat_array(array_concat(
+        iff(Execute,  dynamic(["In-memory/encoded/remote execution"]), dynamic([])),
+        iff(Lure,     dynamic(["# comment / padding lure"]), dynamic([])),
+        iff(Unc,      dynamic(["UNC/WebDAV path"]), dynamic([])),
+        iff(Dns,      dynamic(["nslookup to custom DNS server"]), dynamic([])),
+        iff(Download, dynamic(["Download/URL"]), dynamic([])),
+        iff(RawIp,    dynamic(["Raw IP URL"]), dynamic([])),
+        iff(Hidden,   dynamic(["Hidden/non-interactive"]), dynamic([]))), " | "),
+    NextStep = case(
+        Executed == "Not observed", "Paste recorded, no matching process - review device timeline +/-1 min",
+        FollowOn, "Executed with follow-on activity - contain device, block IOC, scope by IOC/SHA256",
+        "Executed - review command intent, check timeline for payload/persistence"),
+    ProcessChain = iff(isempty(FileName), "-", strcat(GrandParent, " > ", ParentName, " > ", FileName))
+| project Timestamp, Severity, DeviceName, User, EntryPoint, HuntReasons, NextStep,
+    PastedCommand, Executed, SecondsToExec, ProcessChain,
+    CommandLine = coalesce(ProcessCommandLine, "-"), IntegrityLevel = coalesce(IntegrityLevel, "-"),
+    IOC_Url = coalesce(IOC_Url, "-"), IOC_Host = coalesce(IOC_Host, "-"),
+    RemoteDestinations = coalesce(RemoteDestinations, "-"),
+    ChildProcesses = coalesce(ChildProcesses, "-"), ChildCommandSample = coalesce(ChildCommandSample, "-"),
+    SHA256 = coalesce(SHA256, "-"), DeviceId, ReportId = ProcReportId, SeverityRank
+| order by SeverityRank asc, Timestamp desc
+| project-away SeverityRank
