@@ -1,0 +1,23 @@
+// Title:           Lunex Stealer: InstallUtil Started by Loader in %LOCALAPPDATA% Root
+// Rationale:       Finds InstallUtil.exe started by an executable in the root of %LOCALAPPDATA%.
+//                  This matches the Lunex Stealer injection stage, where the loader decrypts a DLL that injects the final stealer into a suspended InstallUtil.exe process.
+//                  Legitimate InstallUtil runs are normally started by msiexec or installers in Program Files, so a user-folder parent is a strong signal.
+//                  InstallUtil running with no arguments further points to process hollowing.
+// MITRE ATT&CK:    T1055.012 – Process Injection: Process Hollowing
+//                  T1036.005 – Masquerading: Match Legitimate Name or Location
+// False positives: Very rare. In-house .NET deployment tools run from a user profile could trigger this. Confirm them by the loader's hash and signer.
+// tags:            LunexStealer, Infostealer, ProcessHollowing, InstallUtil, DefenseEvasion, DefenderXDR, KQL, ThreatHunting
+// Ref:             https://www.threatdown.com/blog/lunex-stealer/
+// ----------------------------------------------------------------------------
+DeviceProcessEvents
+| where Timestamp > ago(7d)
+| where FileName =~ "InstallUtil.exe" or ProcessVersionInfoOriginalFileName =~ "InstallUtil.exe"
+| where InitiatingProcessFolderPath matches regex @"(?i)\\AppData\\Local\\[^\\]+\.exe$"
+    or InitiatingProcessFileName =~ "printspoolngv.exe"
+| extend NoArguments = ProcessCommandLine matches regex @"(?i)installutil(\.exe)?""?\s*$"
+| project Timestamp, DeviceName, AccountName,
+    LoaderPath = InitiatingProcessFolderPath, LoaderSHA256 = InitiatingProcessSHA256,
+    LoaderStartedBy = InitiatingProcessParentFileName,
+    InstallUtilCommandLine = ProcessCommandLine, NoArguments,
+    DeviceId, ReportId
+| order by Timestamp desc
