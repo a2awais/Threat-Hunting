@@ -1,0 +1,23 @@
+// Title:           Lunex Stealer: InstallUtil Making Public Network Connections
+// Rationale:       Finds InstallUtil.exe connecting to public IP addresses.
+//                  In the Lunex Stealer chain, the final stealer runs inside a hollowed InstallUtil process, so any data it sends out would appear to come from InstallUtil.
+//                  Legitimate InstallUtil runs register .NET components locally and rarely connect to the internet. Review the parent process and command line: a user-folder loader as the parent,
+//                  or no arguments, confirms the injection behavior.
+//                  This hunt is based on how the injection works and is not a network indicator published in the source report.
+// MITRE ATT&CK:    T1055.012 – Process Injection: Process Hollowing
+//                  T1041 – Exfiltration Over C2 Channel
+// False positives: Installers run through msiexec that check for updates or download dependencies during setup. Baseline the InstallUtilStartedBy column and exclude verified installer parents.
+// tags:            LunexStealer, Infostealer, Exfiltration, InstallUtil, NetworkHunting, DefenderXDR, KQL, ThreatHunting
+// Ref:             https://www.threatdown.com/blog/lunex-stealer/
+// ----------------------------------------------------------------------------
+DeviceNetworkEvents
+| where Timestamp > ago(7d)
+| where InitiatingProcessFileName =~ "InstallUtil.exe"
+| where RemoteIPType == "Public"
+| summarize FirstSeen = min(Timestamp), LastSeen = max(Timestamp), Connections = count(),
+    Destinations = strcat_array(make_set(strcat(coalesce(RemoteUrl, RemoteIP), ":", RemotePort), 10), ", ")
+    by DeviceName, AccountName = InitiatingProcessAccountName,
+       InstallUtilPath = InitiatingProcessFolderPath,
+       InstallUtilStartedBy = InitiatingProcessParentFileName,
+       InstallUtilCommandLine = InitiatingProcessCommandLine
+| order by FirstSeen desc
