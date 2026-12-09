@@ -1,0 +1,27 @@
+// Title:           Lunex Stealer: PowerShell Runs Loader from %LOCALAPPDATA% Root
+// Rationale:       Finds PowerShell running an executable stored directly in the root of %LOCALAPPDATA%.
+//                  This matches the Lunex Stealer loader stage, where a hidden PowerShell stager started via WMI drops a loader (for example printspoolngv.exe)
+//                  and its encrypted container into that folder, runs it, and then deletes both.
+//                  Rows where PowerShell was started via WMI or ran hidden are listed first.
+//                  The process record stays even after the files are deleted.
+// MITRE ATT&CK:    T1059.001 – Command and Scripting Interpreter: PowerShell
+//                  T1047 – Windows Management Instrumentation
+//                  T1564.003 – Hide Artifacts: Hidden Window
+//                  T1036.005 – Masquerading: Match Legitimate Name or Location
+// False positives: Rare. Legitimate software installs to subfolders, not the root of %LOCALAPPDATA%. Check one-off updaters or portable tools launched by admin scripts against the file hash and its signer.
+// tags:            LunexStealer, Infostealer, PowerShell, WMI, Loader, LocalAppData, DefenderXDR, KQL, ThreatHunting
+// Ref:             https://www.threatdown.com/blog/lunex-stealer/
+// ----------------------------------------------------------------------------
+DeviceProcessEvents
+| where Timestamp > ago(7d)
+| where InitiatingProcessFileName in~ ("powershell.exe", "pwsh.exe")
+| where FolderPath matches regex @"(?i)^[a-z]:\\users\\[^\\]+\\appdata\\local\\[^\\]+\.exe$"
+| extend StartedViaWmi    = InitiatingProcessParentFileName =~ "wmiprvse.exe",
+         HiddenPowerShell = InitiatingProcessCommandLine matches regex @"(?i)-w(indowstyle)?\s+h(idden)?\b"
+| project Timestamp, DeviceName, AccountName,
+    LoaderPath = FolderPath, LoaderSHA256 = SHA256,
+    StartedViaWmi, HiddenPowerShell,
+    PowerShellCommandLine = InitiatingProcessCommandLine,
+    PowerShellStartedBy = InitiatingProcessParentFileName,
+    DeviceId, ReportId
+| order by StartedViaWmi desc, Timestamp desc
