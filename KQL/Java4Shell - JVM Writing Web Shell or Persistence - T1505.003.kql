@@ -1,14 +1,27 @@
 // Title:        Java4Shell - JVM Writing Web Shell or Persistence
 // Rationale:    Hunt: A JVM writes a JSP file (web shell) or writes to SSH, cron, systemd, ld.so.preload, rc.local, profile.d or the Windows Startup folder.
 // MITRE ATT&CK: T1505.003, T1098.004, T1053.003, T1543.002, T1547.001
-// Ref:           https://calif.io/java4shell
+// Ref:           https://www.endorlabs.com/learn/java4shell-unauthenticated-rce-reported-in-openjdk-17-cve-2026-114938
+//                https://equixly.com/blog/2026/11/17/cve-2026-114938-pre-auth-heap-overflow-in-java-17-21-and-25/
+//                https://www.upwind.io/blog/mdr/java4shell-what-we-know-now-and-what-comes-next
+//                https://www.wiz.io/blog/cve-2026-114938-rce-java4shell-openjdk
+//                https://calif.io/java4shell
 // ----------------------------------------------------------------------------
+let JavaHost = dynamic(["java","java.exe","javaw.exe","tomcat7.exe","tomcat8.exe","tomcat9.exe","tomcat10.exe","tomcat11.exe"]);
+let PersistRx = @"(?i)(/\.ssh/authorized_keys|/etc/cron|/var/spool/cron/|/etc/systemd/system/|/etc/ld\.so\.preload|/etc/rc\.local|/etc/profile\.d/|\\Start Menu\\Programs\\Startup\\)";
 DeviceFileEvents
 | where Timestamp > ago(14d)
-| where InitiatingProcessFileName in~ ("java","java.exe","javaw.exe")
+| where InitiatingProcessFileName in~ (JavaHost)
 | where ActionType in ("FileCreated","FileModified","FileRenamed")
-| where FileName matches regex @'(?i)\.jsp[xf]?$'
-    or FolderPath matches regex @'(?i)(/\.ssh/authorized_keys|/etc/cron|/var/spool/cron/|/etc/systemd/system/|/etc/ld\.so\.preload|/etc/rc\.local|/etc/profile\.d/|\\Start Menu\\Programs\\Startup\\)'
-| project Timestamp, DeviceName, ActionType, FolderPath, SHA256,
-          InitiatingProcessAccountName, InitiatingProcessCommandLine
-| order by Timestamp desc
+| extend WebShell = FileName matches regex @"(?i)\.jsp[xf]?$", Persist = FolderPath matches regex PersistRx
+| where WebShell or Persist
+| extend Dir = tostring(parse_path(FolderPath).DirectoryPath)
+// A WAR deployment writes many JSPs into the same folder at once; a web shell is one or two files
+| summarize FirstWrite = min(Timestamp), Files = count(), FileNames = strcat_array(make_set(FileName, 10), ", "),
+    Persistence = max(toint(Persist)), SHA256 = take_any(SHA256), Account = take_any(InitiatingProcessAccountName),
+    JavaCommandLine = take_any(InitiatingProcessCommandLine)
+    by DeviceId, DeviceName, Dir, Minute = bin(Timestamp, 1m)
+| where Persistence == 1 or Files <= 3
+| project FirstWrite, DeviceName, Finding = iff(Persistence == 1, "Persistence file", "JSP web shell candidate"),
+    Dir, Files, FileNames, Account, SHA256, JavaCommandLine, DeviceId
+| order by FirstWrite desc
