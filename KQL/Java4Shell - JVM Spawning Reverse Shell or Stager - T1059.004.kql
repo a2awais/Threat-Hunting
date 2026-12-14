@@ -2,12 +2,20 @@
 // Rationale:    A JVM directly runs a command with reverse-shell, download and execute, base64 to shell or encoded PowerShell syntax.
 //               This catches RCE that succeeds on the first attempt, without a crash.
 // MITRE ATT&CK: T1059.004, T1059.001, T1105
-// Ref:           https://calif.io/java4shell
+// Ref:          https://www.endorlabs.com/learn/java4shell-unauthenticated-rce-reported-in-openjdk-17-cve-2026-114938
+//               https://equixly.com/blog/2026/11/17/cve-2026-114938-pre-auth-heap-overflow-in-java-17-21-and-25/
+//               https://www.upwind.io/blog/mdr/java4shell-what-we-know-now-and-what-comes-next
+//               https://www.wiz.io/blog/cve-2026-114938-rce-java4shell-openjdk
+//               https://calif.io/java4shell
 // ----------------------------------------------------------------------------
+// Java4Shell (CVE-2026-114938): JVM spawning a reverse shell, stager, or executable from a staging folder
+let JavaHost = dynamic(["java","java.exe","javaw.exe","tomcat7.exe","tomcat8.exe","tomcat9.exe","tomcat10.exe","tomcat11.exe"]);
+let StageRx = @"(?i)^(/tmp/|/dev/shm/|/var/tmp/)|\\(windows\\temp|users\\public)\\";
 DeviceProcessEvents
 | where Timestamp > ago(14d)
-| where InitiatingProcessFileName in~ ("java","java.exe","javaw.exe")
-| where ProcessCommandLine matches regex @'(?i)(/dev/(tcp|udp)/|mkfifo|(ba)?sh -i|nc(at)? .*-e |socat .*exec|base64 (-d|--decode)|\|\s*(ba)?sh\b|(curl|wget) .*(/tmp/|/dev/shm/)|downloadstring|iex\s*\(|invoke-webrequest|-urlcache|bitsadmin.*/transfer|-e(nc|ncodedcommand)? [a-z0-9+/=]{40,})'
-| project Timestamp, DeviceName, AccountName, FileName, ProcessCommandLine,
-          InitiatingProcessCommandLine, InitiatingProcessFolderPath, SHA256
+| where InitiatingProcessFileName in~ (JavaHost)
+| where ProcessCommandLine matches regex @"(?i)/dev/(tcp|udp)/|mkfifo|\b(ba)?sh\s+-i\b|\bnc(at)?\s.*\s-[ec]\s|socat\s.*(exec|system):|(curl|wget)\s[^|;]*\|\s*(ba|da|z)?sh\b|base64\s+(-d|--decode)[^|]*\|\s*(ba|da|z)?sh\b|(curl|wget)\s.*\s(/tmp/|/dev/shm/|/var/tmp/)|downloadstring|(iwr|invoke-webrequest|irm|invoke-restmethod)[^|]*\|\s*iex|iex\s*\(|certutil.*-urlcache|bitsadmin.*/transfer|\s-e(nc|ncodedcommand)?\s+[a-z0-9+/=]{40,}"
+    or (FolderPath matches regex StageRx and not(InitiatingProcessFolderPath matches regex StageRx))
+| project Timestamp, DeviceName, AccountName, FileName, FolderPath, ProcessCommandLine,
+    InitiatingProcessCommandLine, InitiatingProcessFolderPath, SHA256
 | order by Timestamp desc
