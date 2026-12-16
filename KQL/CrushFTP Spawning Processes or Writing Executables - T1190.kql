@@ -1,0 +1,35 @@
+// Title:           CrushFTP Spawning Processes or Writing Executables
+// Rationale:       Finds CrushFTP launching child processes, running binaries from its install directory,
+//                  or writing executables and scripts to disk. CrushFTP is a Java file-transfer server, so this rarely happens in normal use.
+//                  It usually means the server was exploited and used to drop or run attacker tooling such as RMM installers, shells or webshells.
+// MITRE ATT&CK:    T1190 Exploit Public-Facing Application
+//                  T1105 Ingress Tool Transfer
+//                  T1059 Command and Scripting Interpreter
+// False positives: Legitimate executable uploads by FTP users.
+// Tags:            ThreatHunting, KQL, DefenderXDR, CrushFTP, InitialAccess, ExploitPublicFacingApp, RMM, Webshell, Ransomware, INCRansomware, CVE-2025-54309, CVE-2020-1472
+// Ref:             https://thedfirreport.com/2026/12/14/crushftp-exploit-leads-to-data-exfiltration-and-inc-ransomware/
+// ----------------------------------------------------------------------------
+let Lookback = 30d;
+let JavaBins = dynamic(["java", "java.exe", "javaw.exe"]);
+union
+(
+    DeviceProcessEvents
+    | where Timestamp > ago(Lookback)
+    | where (InitiatingProcessFileName in~ (JavaBins) and InitiatingProcessCommandLine contains "crushftp")
+        or InitiatingProcessFolderPath contains "crushftp"
+        or FolderPath contains "crushftp"
+    | where FileName !in~ ("java", "java.exe", "javaw.exe", "conhost.exe", "werfault.exe")
+    | project Timestamp, DeviceName, Signal = iff(FolderPath contains "crushftp", "Binary executed from CrushFTP dir", "Child process of CrushFTP"),
+              AccountName, FileName, FolderPath, ProcessCommandLine, Parent = InitiatingProcessFileName, ParentCommandLine = InitiatingProcessCommandLine, SHA256
+),
+(
+    DeviceFileEvents
+    | where Timestamp > ago(Lookback)
+    | where ActionType in ("FileCreated", "FileRenamed")
+    | where (InitiatingProcessFileName in~ (JavaBins) and InitiatingProcessCommandLine contains "crushftp")
+        or InitiatingProcessFolderPath contains "crushftp"
+    | where FileName matches regex @"(?i)\.(exe|dll|ps1|bat|cmd|vbs|hta|msi|sh|jsp|jar)$"
+    | project Timestamp, DeviceName, Signal = "Executable/script written by CrushFTP",
+              AccountName = InitiatingProcessAccountName, FileName, FolderPath, ProcessCommandLine = "", Parent = InitiatingProcessFileName, ParentCommandLine = InitiatingProcessCommandLine, SHA256
+)
+| order by Timestamp desc
