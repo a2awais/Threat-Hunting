@@ -1,0 +1,48 @@
+// Title:           Restic Exfiltration (Renamed Binary, Encoded PowerShell, Wasabi)
+// Rationale:       Finds Restic, an open-source backup tool, being used to exfiltrate data to cloud storage, even when the binary is renamed.
+//                  It matches Restic's command-line syntax and decodes Base64 PowerShell to find hidden repository setup.
+//                  It also flags processes with no vendor metadata that connect to Wasabi S3.
+//                  Ransomware operators commonly abuse Restic before encryption.
+// MITRE ATT&CK:    T1567.002 Exfiltration to Cloud Storage
+//                  T1036.005 Masquerading
+//                  T1059.001 PowerShell
+//                  T1027 Obfuscated Files or Information
+//                  T1053.005 Scheduled Task
+// False positives: Approved Restic backups and approved Wasabi destinations. Allowlist them by host, path and repository, not by filename.
+//                  Signed vendor apps are already excluded.
+// Tags:            ThreatHunting, KQL, DefenderXDR, Exfiltration, Restic, Wasabi, CloudStorage, Masquerading, EncodedPowerShell, Ransomware, INCRansomware
+// Ref:             https://thedfirreport.com/2026/12/14/crushftp-exploit-leads-to-data-exfiltration-and-inc-ransomware/
+// ----------------------------------------------------------------------------
+// Ref: https://thedfirreport.com/2026/12/14/crushftp-exploit-leads-to-data-exfiltration-and-inc-ransomware/
+let Lookback = 30d;
+let ResticCli = @"(?i)(\s(-r|--repo)[\s=]+""?(s3|b2|rest|azure|gs|sftp|rclone|swift):|--password-file|--password-command|--repository-file|RESTIC_REPOSITORY|RESTIC_PASSWORD)";
+let EncCmd    = @"(?i)\s-e(?:c|n\w*)?\s+([A-Za-z0-9+/=]{20,})";
+union
+(
+    DeviceProcessEvents
+    | where Timestamp > ago(Lookback)
+    | where FileName =~ "winupdate.exe"
+        or ProcessCommandLine contains "restic"
+        or ProcessCommandLine contains "Recovery Diagnostics"
+        or ProcessCommandLine has_any ("repo", "repository", "password", "s3", "b2", "rest", "azure", "gs", "sftp", "rclone", "swift", "wasabisys")
+        or (FileName in~ ("powershell.exe", "pwsh.exe") and ProcessCommandLine matches regex EncCmd)
+    | extend Decoded = replace_regex(base64_decode_tostring(extract(EncCmd, 1, ProcessCommandLine)), @"\x00", "")
+    | where FileName =~ "winupdate.exe"
+        or ProcessCommandLine contains "Recovery Diagnostics"
+        or ProcessCommandLine matches regex ResticCli
+        or Decoded matches regex ResticCli
+        or Decoded has_any ("restic", "wasabisys")
+    | project Timestamp, DeviceName, Signal = "Restic CLI / staging", AccountName, FileName, FolderPath, ProcessCommandLine,
+              Decoded = substring(Decoded, 0, 300), Parent = InitiatingProcessFileName, Connections = long(null), SHA256
+),
+(
+    DeviceNetworkEvents
+    | where Timestamp > ago(Lookback)
+    | where RemoteUrl has "wasabisys.com"
+    | where isempty(InitiatingProcessVersionInfoCompanyName)
+    | summarize Timestamp = min(Timestamp), Connections = count()
+        by DeviceName, AccountName = InitiatingProcessAccountName, FileName = InitiatingProcessFileName, FolderPath = InitiatingProcessFolderPath,
+           ProcessCommandLine = InitiatingProcessCommandLine, Parent = InitiatingProcessParentFileName, SHA256 = InitiatingProcessSHA256
+    | extend Signal = "No-vendor process to Wasabi", Decoded = ""
+)
+| order by Timestamp desc
