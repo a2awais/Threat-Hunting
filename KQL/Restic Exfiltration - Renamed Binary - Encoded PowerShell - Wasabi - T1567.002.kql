@@ -10,10 +10,9 @@
 //                  T1053.005 Scheduled Task
 // False positives: Approved Restic backups and approved Wasabi destinations. Allowlist them by host, path and repository, not by filename.
 //                  Signed vendor apps are already excluded.
-// Tags:            ThreatHunting, KQL, DefenderXDR, Exfiltration, Restic, Wasabi, CloudStorage, Masquerading, EncodedPowerShell, Ransomware, INCRansomware
+// Tags:            ThreatHunting, KQL, DefenderXDR, Exfiltration, Restic, Wasabi, CloudStorage, Masquerading, EncodedPowerShell, Ransomware, INCRansomware, CVE-2025-54309, CVE-2020-1472
 // Ref:             https://thedfirreport.com/2026/12/14/crushftp-exploit-leads-to-data-exfiltration-and-inc-ransomware/
 // ----------------------------------------------------------------------------
-// Ref: https://thedfirreport.com/2026/12/14/crushftp-exploit-leads-to-data-exfiltration-and-inc-ransomware/
 let Lookback = 30d;
 let ResticCli = @"(?i)(\s(-r|--repo)[\s=]+""?(s3|b2|rest|azure|gs|sftp|rclone|swift):|--password-file|--password-command|--repository-file|RESTIC_REPOSITORY|RESTIC_PASSWORD)";
 let EncCmd    = @"(?i)\s-e(?:c|n\w*)?\s+([A-Za-z0-9+/=]{20,})";
