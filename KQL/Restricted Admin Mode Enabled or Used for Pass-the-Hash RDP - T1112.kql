@@ -1,0 +1,31 @@
+// Title:           Restricted Admin Mode Enabled or Used for Pass-the-Hash RDP
+// Rationale:       Finds Windows Restricted Admin mode being enabled or used.
+//                  When this mode is on, RDP accepts an NTLM hash instead of a password, which attackers use for Pass-the-Hash lateral movement.
+//                  The hunt covers both sides:
+//                  Target host: the DisableRestrictedAdmin registry change.
+//                  Source host: command lines that enable or use the mode, such as mstsc /restrictedadmin, Mimikatz pth, xfreerdp, or a remote reg add.
+// MITRE ATT&CK:    T1112 Modify Registry
+//                  T1550.002 Pass the Hash
+//                  T1021.001 Remote Desktop Protocol
+// False positives: GPO or script-based hardening, and admins who use Restricted Admin by policy. Allowlist the account and process, not the registry value.
+// Tags:            ThreatHunting, KQL, DefenderXDR, LateralMovement, PassTheHash, RestrictedAdmin, RDP, CredentialAccess, Mimikatz, Ransomware, INCRansomware, CVE-2025-54309, CVE-2020-1472
+// Ref:             https://thedfirreport.com/2026/12/14/crushftp-exploit-leads-to-data-exfiltration-and-inc-ransomware/
+// ----------------------------------------------------------------------------
+union
+(
+    DeviceRegistryEvents
+    | where Timestamp > ago(30d)
+    | where ActionType == "RegistryValueSet"
+    | where RegistryKey endswith @"\Control\Lsa" and RegistryValueName =~ "DisableRestrictedAdmin"
+    | where RegistryValueData in ("0", "0x00000000")
+    | project Timestamp, DeviceName, Signal = "Restricted Admin enabled (target)", AccountName = InitiatingProcessAccountName,
+              Process = InitiatingProcessFileName, CommandLine = InitiatingProcessCommandLine, Parent = InitiatingProcessParentFileName
+),
+(
+    DeviceProcessEvents
+    | where Timestamp > ago(30d)
+    | where ProcessCommandLine has_any ("restrictedadmin", "restricted-admin", "DisableRestrictedAdmin")
+    | project Timestamp, DeviceName, Signal = "Restricted Admin enable/use (source)", AccountName,
+              Process = FileName, CommandLine = ProcessCommandLine, Parent = InitiatingProcessFileName
+)
+| order by Timestamp desc
