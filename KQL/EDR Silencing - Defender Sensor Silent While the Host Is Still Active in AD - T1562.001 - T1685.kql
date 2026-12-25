@@ -1,0 +1,25 @@
+// Title:           EDR Silencing – Defender Sensor Silent While the Host Is Still Active in AD
+// Rationale:       Finds devices whose Defender for Endpoint telemetry stopped while domain controllers still saw them authenticating.
+//                  EDR-silencing tools such as EDRSilencer block the agent's outbound traffic but leave the host online,
+//                  so this catches the effect even when the tool itself can't be seen (renamed, run in memory, or after Defender's own telemetry was cut off).
+// Requirements:    Defender for Identity on your domain controllers, so IdentityLogonEvents is populated.
+// False positives: Expect broken, offboarded or reimaged sensors. Hosts that never onboarded to Defender don't appear.
+// MITRE ATT&CK:    T1562.001 – Impair Defenses: Disable or Modify Tools
+// Tags:            #ThreatHunting #KQL #DefenderXDR #MDI #EDRSilencer #DefenseEvasion #SensorHealth #EDRTampering
+// Sources:         https://github.com/netero1010/EDRSilencer
+//                  https://www.trendaisecurity.com/en-us/resources-insights/trendai-security-blog/edrsilencer-disrupting-endpoint-security-solutions
+// ----------------------------------------------------------------------------
+let SilentFor = 12h;
+let LastMde = DeviceProcessEvents
+    | where Timestamp > ago(7d)
+    | summarize LastMdeReport = max(Timestamp) by Host = tolower(tostring(split(DeviceName, ".")[0]))
+    | where LastMdeReport < ago(SilentFor);
+IdentityLogonEvents
+| where Timestamp > ago(1d) and isnotempty(DeviceName)
+| summarize LastAdActivity = max(Timestamp), Logons = count(), Accounts = make_set(AccountName, 10),
+    LogonTypes = make_set(LogonType, 5) by Host = tolower(tostring(split(DeviceName, ".")[0]))
+| join kind=inner LastMde on Host
+| where LastAdActivity > LastMdeReport + SilentFor
+| extend SilentDuration = LastAdActivity - LastMdeReport
+| project Host, LastMdeReport, LastAdActivity, SilentDuration, Logons, Accounts, LogonTypes
+| order by SilentDuration desc
