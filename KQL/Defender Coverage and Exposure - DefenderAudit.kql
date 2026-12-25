@@ -17,6 +17,7 @@
 //                  A known exploit means exploit code is public, not that the CVE is being exploited in your environment.
 //                  AssetValue is only useful if your organisation sets it.
 //                  Network and IoT devices are out of scope.
+//Tags:             DefenderXDR, KQL, AdvancedHunting, MDE, SecurityPosture, AssetInventory, VulnerabilityManagement, ExposureManagement
 // ----------------------------------------------------------------------------
 // Defender coverage and risk: what to fix first
 let Checks = datatable(ConfigurationId:string, Check:string, Kind:string)
