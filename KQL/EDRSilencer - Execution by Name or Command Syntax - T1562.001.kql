@@ -1,0 +1,27 @@
+// Title:           EDRSilencer – Execution by Name or Command Syntax
+// Rationale:       Finds runs of EDRSilencer, a public tool that adds Windows Filtering Platform rules to stop EDR agents sending telemetry and alerts.
+//                  Renamed copies are caught by the tool's command syntax (blockedr, block <path>, unblockall, unblock <id>).
+// False positives: Rare. Expect red team or purple team exercises.
+// MITRE ATT&CK:    T1562.001 – Impair Defenses: Disable or Modify Tools
+// Tags:            #ThreatHunting #KQL #DefenderXDR #EDRSilencer #DefenseEvasion #WFP #EDRTampering
+// Sources:         https://github.com/netero1010/EDRSilencer
+//                  https://www.trendaisecurity.com/en-us/resources-insights/trendai-security-blog/edrsilencer-disrupting-endpoint-security-solutions
+// ----------------------------------------------------------------------------
+DeviceProcessEvents
+| where Timestamp > ago(30d)
+| where FileName =~ "EDRSilencer.exe"
+    or ProcessVersionInfoOriginalFileName =~ "EDRSilencer.exe"
+    or ProcessCommandLine has_any ("blockedr", "unblockall")
+    or ProcessCommandLine matches regex @"(?i)\sblock\s+""?[a-z]:\\[^""]+\.exe"
+    or ProcessCommandLine matches regex @"(?i)\sunblock\s+\d+\s*""?$"
+| extend Finding = case(
+    ProcessCommandLine has "blockedr", "Block all detected EDR processes",
+    ProcessCommandLine has "unblockall", "Remove all EDRSilencer filters (cleanup)",
+    ProcessCommandLine matches regex @"(?i)\sunblock\s+\d+", "Remove a specific filter",
+    ProcessCommandLine matches regex @"(?i)\sblock\s", "Block a specific process",
+    "EDRSilencer binary")
+| project Timestamp, DeviceName, Finding, AccountName,
+    ProcessChain = strcat(InitiatingProcessParentFileName, " > ", InitiatingProcessFileName, " > ", FileName),
+    ProcessCommandLine, FolderPath, ProcessVersionInfoOriginalFileName, SHA256,
+    InitiatingProcessCommandLine, DeviceId, ReportId
+| order by Timestamp desc
