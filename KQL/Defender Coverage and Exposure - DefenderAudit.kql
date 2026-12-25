@@ -1,0 +1,106 @@
+// Title:           Defender Coverage and Exposure: Which Devices to Fix First
+// Rationale:       Lists servers and workstations that need attention in Microsoft Defender: not onboarded, sensor not active, key antivirus protections off or outdated, or critical CVEs with a known exploit.
+//                  Results are ranked by internet exposure, asset value and exploit availability.
+//                  Each row shows an action, a finding and up to 5 sample CVEs, ready to hand to the team that owns the fix.
+//                  Category: Posture / Inventory (threat hunting)
+//                  Platform: Microsoft Defender XDR (Advanced Hunting)
+// MITRE ATT&CK (risk context only; this query doesn't detect attacker activity)
+//                  T1685: Disable or Modify Tools (protection that is off or impaired)
+//                  T1190: Exploit Public-Facing Application (internet-facing devices with exploitable CVEs)
+//                  M1047: Audit
+//                  M1051: Update Software
+// False positives and limitations":
+//                  Retired, reimaged or powered-off devices can show as inactive. Check LastSeen.
+//                  Third-party antivirus can leave Defender in passive mode. Some antivirus findings are suppressed there, so confirm the other product is healthy.
+//                  Unknown internet exposure doesn't mean internal.
+//                  Blank CVE columns don't mean a device is clean.
+//                  A known exploit means exploit code is public, not that the CVE is being exploited in your environment.
+//                  AssetValue is only useful if your organisation sets it.
+//                  Network and IoT devices are out of scope.
+// ----------------------------------------------------------------------------
+// Defender coverage and risk: what to fix first
+let Checks = datatable(ConfigurationId:string, Check:string, Kind:string)
+[
+    "scid-2000", "Sensor not enabled",            "Base",
+    "scid-2001", "Sensor data collection issue",  "Base",
+    "scid-2002", "Sensor communication impaired", "Base",
+    "scid-2003", "Tamper protection off",         "Base",
+    "scid-2010", "Antivirus off",                 "ActiveAV",
+    "scid-2011", "Signatures outdated",           "Base",
+    "scid-2012", "Real-time protection off",      "ActiveAV",
+    "scid-91",   "Behaviour monitoring off",      "ActiveAV",
+    "scid-5090", "Real-time protection off",      "ActiveAV",
+    "scid-5095", "Signatures outdated",           "Base",
+    "scid-6090", "Real-time protection off",      "ActiveAV",
+    "scid-6095", "Signatures outdated",           "Base"
+];
+let Assessment = DeviceTvmSecureConfigurationAssessment
+    | where ConfigurationId in ((Checks | project ConfigurationId))
+    | summarize arg_max(Timestamp, IsCompliant, IsApplicable, Context) by DeviceId, ConfigurationId;
+let AvMode = Assessment
+    | where ConfigurationId == "scid-2010"
+    | extend Code = tostring(parse_json(Context)[0][0])
+    | project DeviceId, AVMode = case(Code == "0", "Active", Code == "1", "Passive",
+                                      Code == "4", "EDR block", "Unknown");
+let Findings = Assessment
+    | where IsApplicable == true and IsCompliant == false
+    | lookup kind=inner Checks on ConfigurationId
+    | lookup kind=leftouter AvMode on DeviceId
+    | where not(Kind == "ActiveAV" and AVMode in ("Passive", "EDR block"))
+    | summarize Issues = make_set(Check) by DeviceId;
+let Assessed = Assessment | distinct DeviceId | extend Assessed = true;
+let CVEs = DeviceTvmSoftwareVulnerabilities
+    | where VulnerabilitySeverityLevel == "Critical"
+    | distinct DeviceId, CveId
+    | lookup kind=leftouter (DeviceTvmSoftwareVulnerabilitiesKB
+        | project CveId, IsExploitAvailable) on CveId
+    | summarize CriticalCVEs    = dcount(CveId),
+                ExploitableCVEs = dcountif(CveId, IsExploitAvailable == true),
+                Exploitable     = make_set_if(CveId, IsExploitAvailable == true, 5),
+                AnyCritical     = make_set(CveId, 5)
+        by DeviceId
+    | extend CVESample = strcat_array(iff(ExploitableCVEs > 0, Exploitable, AnyCritical), ", ");
+DeviceInfo
+| where Timestamp > ago(30d)
+| summarize arg_max(Timestamp, *),
+    FacingYes = countif(IsInternetFacing == true),
+    FacingNo  = countif(IsInternetFacing == false)
+    by DeviceId
+| where isempty(MergedToDeviceId)
+| where DeviceType in~ ("Server", "Workstation")
+| where OnboardingStatus != "Unsupported"
+| lookup kind=leftouter Findings on DeviceId
+| lookup kind=leftouter AvMode on DeviceId
+| lookup kind=leftouter Assessed on DeviceId
+| lookup kind=leftouter CVEs on DeviceId
+| extend Issues = strcat_array(Issues, ", ")
+| extend InternetFacing = case(FacingYes > 0, "Yes", FacingNo > 0, "No", "Unknown")
+| extend HasGap = OnboardingStatus != "Onboarded" or SensorHealthState != "Active" or isnotempty(Issues),
+         HasExploit = coalesce(ExploitableCVEs, 0) > 0
+| extend Action = case(
+    OnboardingStatus != "Onboarded", "Onboard",
+    SensorHealthState != "Active",   "Fix sensor",
+    isnotempty(Issues),              "Fix Defender settings",
+    HasExploit,                      "Patch",
+    isnull(Assessed),                "Verify",
+    "None")
+| extend Finding = case(
+    OnboardingStatus != "Onboarded", strcat("Not onboarded: ", OnboardingStatus),
+    SensorHealthState != "Active",   strcat("Sensor: ", SensorHealthState),
+    isnotempty(Issues),              Issues,
+    HasExploit,                      "Critical CVE with known exploit",
+    isnull(Assessed),                "Not assessed",
+    "")
+| extend Priority = case(
+    InternetFacing == "Yes" and (HasGap or HasExploit), "P1",
+    HasGap and (AssetValue == "High" or DeviceType =~ "Server"), "P2",
+    HasGap,               "P3",
+    HasExploit,           "P4",
+    isnull(Assessed),     "P5",
+    "OK")
+| where Priority != "OK"
+| extend AssetRank = case(AssetValue == "High", 1, AssetValue == "Low", 3, 2)
+| order by Priority asc, AssetRank asc, ExploitableCVEs desc, CriticalCVEs desc
+| project Priority, DeviceName, DeviceType, OSPlatform, InternetFacing, AssetValue,
+    Action, Finding, AVMode, ExploitableCVEs, CriticalCVEs, CVESample,
+    ExposureLevel, MachineGroup, DeviceManualTags, LastSeen = Timestamp
