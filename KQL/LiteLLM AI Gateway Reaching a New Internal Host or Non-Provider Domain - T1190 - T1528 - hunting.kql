@@ -1,0 +1,42 @@
+// Title:           LiteLLM AI Gateway Reaching a New Internal Host or Non-Provider Domain (Key Redirect / SSRF)
+// Rationale:       Finds a running LiteLLM proxy connecting to an internal host or a non-provider domain it hadn't used in the previous 23 days.
+//                  With GHSA-6g5v-v6mm-qqfv, anyone holding a valid virtual key can make the gateway send its upstream provider key to an address they choose,
+//                  or make requests to internal systems on their behalf. No new process is created,
+//                  so a process-based rule can't see it.
+// False positives: A newly added model provider, callback or logging integration such as Langfuse.
+//                  Compare a hit with the gateway's config changes from the same day, and add the providers you use to ProviderDomains.
+// MITRE ATT&CK:    T1190 – Exploit Public-Facing Application
+//                  T1528 – Steal Application Access Token
+//                  On Linux, RemoteUrl is often empty, so external destinations only match when a domain was recorded. Internal hosts always match by IP.
+// Tags:            LiteLLM, AI Gateway, GHSA-6g5v-v6mm-qqfv, SSRF, Credential Access, LLMjacking
+// Sources:         https://github.com/BerriAI/litellm/security/advisories/GHSA-6g5v-v6mm-qqfv
+//                  https://labs.cloudsecurityalliance.org/research/csa-research-note-litellm-december-advisories-admin-takeover/
+//                  https://www.lupovis.io/blog/litellm-gateways-ai-provider-keys-two-crews
+// ----------------------------------------------------------------------------
+let Recent = 7d;
+let Baseline = 23d;
+let ProxyPattern = @"(?i)(litellm[/\\.]proxy|proxy_server|proxy_cli|[/\\]bin[/\\]litellm\b|\blitellm(\.exe)?\s+--)";
+let PkgManager = @"(?i)(\bpip[0-9.]*\b|\bpipx\b|\bpoetry\b|\bconda\b|-m\s+pip\b)";
+// Add the providers your gateway legitimately routes to
+let ProviderDomains = dynamic(["openai.com", "anthropic.com", "googleapis.com", "azure.com", "amazonaws.com"]);
+let Gateway = DeviceNetworkEvents
+    | where Timestamp > ago(Recent + Baseline)
+    | where InitiatingProcessCommandLine has "litellm"
+    | where InitiatingProcessCommandLine matches regex ProxyPattern
+    | where not(InitiatingProcessCommandLine matches regex PkgManager)
+    | where ActionType !in ("InboundConnectionAccepted", "ListeningConnectionCreated")
+    | extend Internal = ipv4_is_private(RemoteIP)
+    | where Internal == true or (isnotempty(RemoteUrl) and not(RemoteUrl has_any (ProviderDomains)))
+    | extend Dest = iff(isnotempty(RemoteUrl), tolower(RemoteUrl), strcat(RemoteIP, ":", RemotePort));
+let Known = Gateway
+    | where Timestamp < ago(Recent)
+    | distinct DeviceId, Dest;
+Gateway
+| where Timestamp >= ago(Recent)
+| join kind=leftanti Known on DeviceId, Dest
+| summarize FirstSeen = min(Timestamp), LastSeen = max(Timestamp), Connections = count(),
+    RemoteIPs = make_set(RemoteIP, 5), Ports = make_set(RemotePort), Actions = make_set(ActionType)
+    by DeviceId, DeviceName, Dest, Internal, Account = InitiatingProcessAccountName
+| extend Finding = iff(Internal, "Gateway reached a new internal host (possible SSRF)",
+    "Gateway reached a new non-provider domain (possible key redirect)")
+| order by FirstSeen desc
