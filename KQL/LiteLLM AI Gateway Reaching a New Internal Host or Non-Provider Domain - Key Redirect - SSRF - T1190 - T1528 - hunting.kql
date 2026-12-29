@@ -3,12 +3,13 @@
 //                  With GHSA-6g5v-v6mm-qqfv, anyone holding a valid virtual key can make the gateway send its upstream provider key to an address they choose,
 //                  or make requests to internal systems on their behalf. No new process is created,
 //                  so a process-based rule can't see it.
+//                  Seen in intrusions where attackers reached the gateway after compromising a Next.js front end through React2Shell.
 // False positives: A newly added model provider, callback or logging integration such as Langfuse.
 //                  Compare a hit with the gateway's config changes from the same day, and add the providers you use to ProviderDomains.
 // MITRE ATT&CK:    T1190 – Exploit Public-Facing Application
 //                  T1528 – Steal Application Access Token
 //                  On Linux, RemoteUrl is often empty, so external destinations only match when a domain was recorded. Internal hosts always match by IP.
-// Tags:            LiteLLM, AI Gateway, GHSA-6g5v-v6mm-qqfv, SSRF, Credential Access, LLMjacking
+// Tags:            LiteLLM, AI Gateway, GHSA-6g5v-v6mm-qqfv, SSRF, Credential Access, LLMjacking, React2Shell
 // Sources:         https://github.com/BerriAI/litellm/security/advisories/GHSA-6g5v-v6mm-qqfv
 //                  https://labs.cloudsecurityalliance.org/research/csa-research-note-litellm-december-advisories-admin-takeover/
 //                  https://www.lupovis.io/blog/litellm-gateways-ai-provider-keys-two-crews
