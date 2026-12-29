@@ -1,0 +1,45 @@
+// Title:           React2Shell Follow-Up: Node Web Runtime Planting SSH Keys or Querying Cloud Metadata
+// Rationale:       Finds two follow-up actions from React2Shell credential-theft campaigns such as React2Keys.
+//                  Both outlast patching:
+//                  - a Node or Bun web process, or its direct child, writing to authorized_keys (searched over 30 days)
+//                  - a Node workload contacting the cloud metadata service for the first time to collect temporary cloud credentials (last 7 days compared with the previous 23)
+//                  The initial payload runs inside the Node process without spawning a shell, so the existing rules that look for shell child processes miss these steps.
+// Limitations:     Reads of environment variables and .env files inside the Node process aren't recorded by Defender, so the initial secret harvesting itself isn't visible.
+// False positives: Node-based provisioning tools that manage SSH keys, or an app that started using an instance role after a recent deployment.
+// MITRE ATT&CK:    T1098.004 – Account Manipulation: SSH Authorized Keys
+//                  T1552.005 – Unsecured Credentials: Cloud Instance Metadata API
+// Tags:            React2Shell, React2Keys, CVE-2025-55182, Next.js, Node.js, Persistence, Cloud Credentials
+// Sources:         https://www.cloudsek.com/blog/react2keys-react2shell-ai-powered-credential-theft
+//                  https://www.securityweek.com/react2keys-campaign-steals-50000-credentials-via-react2shell-exploitation/
+//                  https://www.microsoft.com/en-us/security/blog/2025/12/15/defending-against-the-cve-2025-55182-react2shell-vulnerability-in-react-server-components/
+// ----------------------------------------------------------------------------
+let Lookback = 30d;
+let Recent = 7d;
+let Baseline = 23d;
+let WebRuntime = dynamic(["node", "node.exe", "bun"]);
+let MetadataIPs = dynamic(["169.254.169.254", "169.254.170.2"]);
+let SshKeys = DeviceFileEvents
+    | where Timestamp > ago(Lookback)
+    | where FileName in~ ("authorized_keys", "authorized_keys2")
+    | where ActionType in ("FileCreated", "FileModified", "FileRenamed")
+    | where InitiatingProcessFileName in~ (WebRuntime) or InitiatingProcessParentFileName in~ (WebRuntime)
+    | project Timestamp, DeviceId, DeviceName, Finding = "SSH key written by web runtime lineage",
+        Detail = FolderPath, Account = InitiatingProcessAccountName,
+        ProcessChain = strcat(InitiatingProcessParentFileName, " > ", InitiatingProcessFileName),
+        CommandLine = InitiatingProcessCommandLine;
+let Meta = DeviceNetworkEvents
+    | where Timestamp > ago(Recent + Baseline)
+    | where RemoteIP in (MetadataIPs)
+    | where InitiatingProcessFileName in~ (WebRuntime) or InitiatingProcessParentFileName in~ (WebRuntime);
+let KnownMeta = Meta | where Timestamp < ago(Recent) | distinct DeviceId;
+let NewMeta = Meta
+    | where Timestamp >= ago(Recent)
+    | join kind=leftanti KnownMeta on DeviceId
+    | summarize Timestamp = min(Timestamp), Connections = count(), CmdLines = make_set(InitiatingProcessCommandLine, 3)
+        by DeviceId, DeviceName, Account = InitiatingProcessAccountName,
+           ProcessChain = strcat(InitiatingProcessParentFileName, " > ", InitiatingProcessFileName)
+    | extend Finding = "Web runtime queried cloud metadata for the first time",
+        Detail = strcat(Connections, " connection(s)"), CommandLine = tostring(CmdLines[0]);
+union SshKeys, NewMeta
+| project Timestamp, DeviceName, Finding, Detail, Account, ProcessChain, CommandLine, DeviceId
+| order by Timestamp desc
