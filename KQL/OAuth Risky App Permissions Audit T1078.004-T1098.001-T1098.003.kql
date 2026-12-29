@@ -1,22 +1,22 @@
-//    Risky OAuth App Permissions: App-Only and Delegated
-//    Which enabled apps could an attacker use to read mail, plant credentials or
-//    escalate privileges, and does anyone still need them?
+//       Risky OAuth App Permissions: App-Only and Delegated
+//       Which enabled apps could an attacker use to read mail, plant credentials or
+//       escalate privileges, and does anyone still need them?
 //
-//    App-only = the app signs in as itself: no user, no MFA, tenant-wide reach.
-//    Delegated = the app acts as a user and can't exceed that user's rights.
+//       App-only = the app signs in as itself: no user, no MFA, broad reach within its granted permissions.
+//       Delegated = the app acts as a user and can't exceed that user's rights.
 //
-//    Review top to bottom: PrivEsc_AppOnly, then DataAccess_AppOnly.
-//    "(in use)" = the permission is actually exercised. Inactive 90d+ = easiest to disable.
-//    Verified publisher does not mean safe (see ConnectWise/SkyKick).
+//       Review top to bottom: PrivEsc_AppOnly, DataAccess_AppOnly, then DataRead_AppOnly (read-all, lowest tier).
+//       "(in use)" = app governance reports the permission is exercised.
+//       No sign-in 90d+ = candidate for owner review before disabling.
+//       Verified publisher does not mean safe (see ConnectWise/SkyKick).
 //
-//    Seen in the wild: Midnight Blizzard (2024), ConnectWise/SkyKick (2026), todyl | HuntressLabs (2026)
-//    Stolen App Credentials, Real Access: An Actor Is Signing Into Entra ID and Azure DevOps as Your Workloads 
-//    Related (not covered here): Vercel/Context.ai (Google Workspace), OneDrive File Picker scope flaw (Oasis)
-//    MITRE: T1078.004, T1098.001, T1098.003 | Requires: app governance in Defender for Cloud Apps
-//    Tune: edit the two lists below. OnlyRisky = false lists every enabled app.
-//    Risky OAuth App Permissions: App-Only and Delegated
-//    Tiers: PrivEsc, then write-capable data access, then read-all data access. Tune the lists below.
-//    OnlyRisky = false lists every enabled app.
+//       Seen in the wild: Midnight Blizzard (2024), ConnectWise/SkyKick (Oct 2026),
+//       stolen app-secret campaign (Nov 2026, reported by Todyl and Huntress)
+//       Related (not covered here): Vercel/Context.ai (Google Workspace), OneDrive File Picker scope flaw (Oasis)
+//       Scope: inventory of granted permissions only. It does not show app credentials,
+//       directory roles held by apps, or Azure RBAC / Key Vault access.
+//       MITRE: T1078.004, T1098.001, T1098.003 | Requires: app governance in Defender for Cloud Apps
+//       Tune: edit the three lists below. OnlyRisky = false lists every enabled app.
 let OnlyRisky = true;
 let PrivEsc = dynamic(["Application.ReadWrite.All","AppRoleAssignment.ReadWrite.All",
  "RoleManagement.ReadWrite.Directory","Directory.ReadWrite.All",
@@ -67,8 +67,13 @@ OAuthAppInfo
     "No risky permissions")
 | where ReviewReason != "No risky permissions" or not(OnlyRisky)
 | extend Activity = case(isnull(LastUsed), "Unknown", LastUsed < ago(90d), "No sign-in 90d+", "Active")
-| order by array_length(PrivEsc_AppOnly) desc, array_length(DataAccess_AppOnly) desc,
-           array_length(DataRead_AppOnly) desc, LastModified desc
+| extend Rank = case(
+    array_length(PrivEsc_AppOnly) > 0, 0,
+    array_length(DataAccess_AppOnly) > 0, 1,
+    array_length(DelegatedHigh_ExternalUnverified) > 0, 2,
+    array_length(DataRead_AppOnly) > 0, 3,
+    4)
+| order by Rank asc, LastModified desc
 | project AppName, ReviewReason, Publisher, AppOrigin, AppOwnerTenantId,
           AdminConsented = case(AdminConsented == true, "Yes", AdminConsented == false, "No", "Unknown"),
           Activity, LastUsed = format_datetime(LastUsed, "yyyy-MM-dd"),
