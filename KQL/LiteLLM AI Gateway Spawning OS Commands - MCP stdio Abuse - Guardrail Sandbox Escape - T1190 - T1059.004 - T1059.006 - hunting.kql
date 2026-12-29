@@ -10,12 +10,13 @@
 //                  T1059.004 – Command and Scripting Interpreter: Unix Shell
 //                  T1059.006 – Command and Scripting Interpreter: Python
 // Limitations:     A LiteLLM proxy started with no arguments from a non-standard path isn't recognised as the gateway, so it's missed rather than flagged.
-// Tags:            LiteLLM, AI Gateway, CVE-2026-42271, GHSA-w3rf-r5cc-8jcg, MCP, LLMjacking, Execution
+// Tags:            LiteLLM, AI Gateway, CVE-2026-42271, CVE-2026-40217, CVE-2026-47101, CVE-2026-47102, GHSA-w3rf-r5cc-8jcg, MCP, LLMjacking, React2Shell, Execution
 // Sources:         https://nvd.nist.gov/vuln/detail/cve-2026-42271
 //                  https://github.com/BerriAI/litellm/security/advisories/GHSA-v4p8-mg3p-g94g
 //                  https://github.com/BerriAI/litellm/security/advisories/GHSA-w3rf-r5cc-8jcg
-//                  https://labs.cloudsecurityalliance.org/research/csa-research-note-litellm-december-advisories-admin-takeover/
+//                  https://thehackernews.com/2026/06/litellm-vulnerability-chain-lets-low.html
 //                  https://www.lupovis.io/blog/litellm-gateways-ai-provider-keys-two-crews
+//                  https://labs.cloudsecurityalliance.org/research/csa-research-note-litellm-december-advisories-admin-takeover/
 // ----------------------------------------------------------------------------
 // Running LiteLLM proxy launching OS commands (MCP stdio abuse or guardrail sandbox escape)
 let Lookback = 30d;
