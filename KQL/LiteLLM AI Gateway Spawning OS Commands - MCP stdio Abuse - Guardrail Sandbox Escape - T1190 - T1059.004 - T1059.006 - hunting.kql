@@ -1,0 +1,41 @@
+// Title:           LiteLLM AI Gateway Spawning OS Commands (MCP stdio Abuse / Guardrail Sandbox Escape)
+// Rationale:       Finds a running LiteLLM proxy starting shells, recon or download tools, or inline Python.
+//                  Attackers reach code execution on the gateway several ways:
+//                  - Through the MCP server test endpoints (CVE-2026-42271)
+//                  - Through a Custom Code Guardrail sandbox escape (CVE-2026-40217, GHSA-w3rf-r5cc-8jcg), after taking over an admin account with chains such as CVE-2026-47101 + CVE-2026-47102
+//                  - After compromising a neighbouring Next.js app through React2Shell
+//                  A healthy gateway never runs OS commands, so any hit is worth checking. Package-manager checks such as pip show litellm are excluded.
+// False positives: Rare. A custom guardrail or callback written to shell out on purpose will match.
+// MITRE ATT&CK:    T1190 – Exploit Public-Facing Application
+//                  T1059.004 – Command and Scripting Interpreter: Unix Shell
+//                  T1059.006 – Command and Scripting Interpreter: Python
+// Limitations:     A LiteLLM proxy started with no arguments from a non-standard path isn't recognised as the gateway, so it's missed rather than flagged.
+// Tags:            LiteLLM, AI Gateway, CVE-2026-42271, GHSA-w3rf-r5cc-8jcg, MCP, LLMjacking, Execution
+// Sources:         https://nvd.nist.gov/vuln/detail/cve-2026-42271
+//                  https://github.com/BerriAI/litellm/security/advisories/GHSA-v4p8-mg3p-g94g
+//                  https://github.com/BerriAI/litellm/security/advisories/GHSA-w3rf-r5cc-8jcg
+//                  https://labs.cloudsecurityalliance.org/research/csa-research-note-litellm-december-advisories-admin-takeover/
+//                  https://www.lupovis.io/blog/litellm-gateways-ai-provider-keys-two-crews
+// ----------------------------------------------------------------------------
+// Running LiteLLM proxy launching OS commands (MCP stdio abuse or guardrail sandbox escape)
+let Lookback = 30d;
+// Running proxy only: litellm launcher, uvicorn/gunicorn app, or proxy CLI
+let ProxyPattern = @"(?i)(litellm[/\\.]proxy|proxy_server|proxy_cli|[/\\]bin[/\\]litellm\b|\blitellm(\.exe)?\s+--)";
+// Package-manager queries (e.g. "pip3 show litellm") are not the gateway
+let PkgManager = @"(?i)(\bpip[0-9.]*\b|\bpipx\b|\bpoetry\b|\bconda\b|-m\s+pip\b)";
+let Suspicious = dynamic(["sh", "bash", "dash", "zsh", "ash", "busybox", "curl", "wget", "nc", "ncat", "netcat",
+    "socat", "id", "whoami", "uname", "hostname", "env", "printenv", "base64", "cat", "perl", "ruby",
+    "cmd.exe", "powershell.exe", "pwsh", "pwsh.exe", "curl.exe"]);
+DeviceProcessEvents
+| where Timestamp > ago(Lookback)
+| where InitiatingProcessCommandLine has "litellm"
+| where InitiatingProcessCommandLine matches regex ProxyPattern
+| where not(InitiatingProcessCommandLine matches regex PkgManager)
+| where FileName in~ (Suspicious)
+    or (FileName startswith "python" and ProcessCommandLine matches regex @"\s-c\s")
+| where not(ProcessCommandLine has "prisma")   // LiteLLM runs Prisma migrations at startup
+| project Timestamp, DeviceName, Account = AccountName,
+    ProcessChain = strcat(InitiatingProcessParentFileName, " > ", InitiatingProcessFileName, " > ", FileName),
+    CommandLine = ProcessCommandLine, GatewayCommandLine = InitiatingProcessCommandLine,
+    FolderPath, SHA256, DeviceId, ReportId
+| order by Timestamp desc
